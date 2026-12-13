@@ -10,7 +10,7 @@
 - مسائل للتدريب: بيطلع مسألة كاملة بكل المتطلبات، وأنا أكتب الـhosts والـvalid hosts والـgateway وأول وآخر IP والـbroadcast، وهو يصحح كل خانة ويطلع النتيجة والحل لو وقفت
 - تدريب Subnetting سريع بأسئلة عشوائية، وبيسجل كل سؤال جربته وإجابتي والإجابة الصح تحت
 - محلل IP بيطلع الشبكة والـbroadcast والـmask لأي عنوان
-- رسم Topology للمثال اللي في الصور: راوتر أساسي وسويتش لكل قسم، وكل وصلة مكتوب عليها الشبكة والـgateway
+- رسم Topology بيتعمل من التقسيمة اللي مدخلاها في المخطط نفسه: راوتر أساسي وسويتش لكل قسم، وكل وصلة مكتوب عليها الشبكة والـgateway، ولو غيرت الأرقام الرسم بيتغير معاها
 
 المثال اللي في الصور شبكة 192.168.10.0/24 متقسمة على 8 أقسام، استخدمت 188 عنوان من 256.
 
@@ -28,7 +28,7 @@ It is called Smart VLSM Planner. Plain Python, no external libraries. It has:
 - Practice problems: it generates a full problem with all requirements stated, I fill in hosts, valid hosts, gateway, first and last usable and broadcast, and it marks every field, gives a score, and shows the solution if I am stuck
 - A quick subnetting trainer with random questions, keeping a history of each question, my answer and the correct one
 - An IP analyzer for network, broadcast and mask
-- A topology drawing of the example in the screenshots: a core router, a switch per department, and each link labelled with its subnet and gateway
+- A topology drawing generated from the plan typed into the planner: a core router, a switch per department, and each link labelled with its subnet and gateway; change the numbers and the drawing changes with them
 
 The example in the screenshots splits 192.168.10.0/24 across eight departments and uses 188 of the 256 addresses.
 

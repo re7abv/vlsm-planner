@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Smart VLSM Planner — VLSM planning, full problems/self-test, subnetting
-trainer, IP analyzer, and a small-office network design example.
+trainer, IP analyzer, and a network topology drawn from the current plan.
 Python standard library only."""
 import csv, ipaddress, math, os, random, tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -33,18 +33,74 @@ def allocate_vlsm(base_cidr, requirements):
         cursor += size
     return out
 
-def analyze_ip(text):
-    iface = ipaddress.ip_interface(text.strip())
-    net = iface.network; ip = iface.ip
-    cls = "A" if ip.packed[0] < 128 else "B" if ip.packed[0] < 192 else \
-          "C" if ip.packed[0] < 224 else "D (multicast)" if ip.packed[0] < 240 else "E (reserved)"
-    return dict(ip=str(ip), prefix=net.prefixlen, mask=str(net.netmask),
-        wildcard=str(net.hostmask), network=str(net.network_address),
-        broadcast=str(net.broadcast_address), first=str(net.network_address+1) if net.num_addresses>2 else "-",
-        last=str(net.broadcast_address-1) if net.num_addresses>2 else "-",
-        total=net.num_addresses, usable=max(net.num_addresses-2,0), cls=cls,
-        scope="Private" if ip.is_private else "Public" if ip.is_global else "Special/reserved",
-        binary=".".join(f"{b:08b}" for b in ip.packed))
+def analyze_ip(text, mask_text=None):
+    """Manual check: accept an IP and/or a mask/prefix typed by the user.
+
+    Forms: "255.255.255.192", "/26", "192.168.10.77/26",
+    "192.168.10.77/255.255.255.192", "192.168.10.77 255.255.255.192",
+    or separate ip / mask_text arguments. IP is optional: with a mask
+    alone, network/range come back as "-".
+    """
+    text = (text or "").strip()
+    mask_text = (mask_text or "").strip()
+    ip = None; prefix = None
+    parts = text.replace(",", " ").split()
+    if len(parts) == 2 and not mask_text:
+        text, mask_text = parts
+    elif len(parts) > 1:
+        raise ValueError("Enter an IP and a mask, e.g. 192.168.10.77 and 255.255.255.192")
+    if "/" in text:
+        addr, _, suffix = text.partition("/")
+        if addr:
+            ip = ipaddress.ip_address(addr)
+        if not mask_text:
+            mask_text = suffix
+    elif text:
+        # A lone dotted value with a mask field filled is the IP; a lone
+        # value that is a valid netmask and no mask field is the mask.
+        if mask_text:
+            ip = ipaddress.ip_address(text)
+        else:
+            try:
+                ipaddress.ip_network(("0.0.0.0", text))
+                mask_text = text
+            except ValueError:
+                ip = ipaddress.ip_address(text)
+    if mask_text:
+        m = mask_text.lstrip("/")
+        if m.isdigit():
+            prefix = int(m)
+            if not 0 <= prefix <= 32:
+                raise ValueError("Prefix must be between 0 and 32")
+        else:
+            try:
+                prefix = ipaddress.ip_network(("0.0.0.0", m)).prefixlen
+            except ValueError:
+                raise ValueError(f"{m} is not a valid subnet mask")
+    if prefix is None:
+        raise ValueError("Enter a subnet mask (e.g. 255.255.255.192) or a prefix (e.g. /26)")
+    if ip is not None and ip.version != 4:
+        raise ValueError("IPv4 only")
+    net = ipaddress.ip_network((str(ip), prefix), strict=False) if ip else \
+        ipaddress.ip_network(("0.0.0.0", prefix))
+    size = net.num_addresses
+    cls = scope = "-"
+    if ip is not None:
+        cls = "A" if ip.packed[0] < 128 else "B" if ip.packed[0] < 192 else \
+              "C" if ip.packed[0] < 224 else "D (multicast)" if ip.packed[0] < 240 else "E (reserved)"
+        scope = "Private" if ip.is_private else "Public" if ip.is_global else "Special/reserved"
+    return dict(ip=str(ip) if ip else "-", prefix=prefix, mask=str(net.netmask),
+        wildcard=str(net.hostmask),
+        network=str(net.network_address) if ip else "-",
+        broadcast=str(net.broadcast_address) if ip else "-",
+        first=str(net.network_address+1) if ip and size > 2 else "-",
+        last=str(net.broadcast_address-1) if ip and size > 2 else "-",
+        total=size, usable=max(size-2, 0), cls=cls, scope=scope,
+        host_bits=32-prefix,
+        borrowed=prefix-24 if prefix >= 24 else "-",
+        subnets24=2**(prefix-24) if prefix >= 24 else "-",
+        mask_last=net.netmask.packed[3],
+        binary=".".join(f"{b:08b}" for b in (ip.packed if ip else net.netmask.packed)))
 
 def make_question(rng=random):
     kind = rng.choice(["network","broadcast","usable","mask","size"])
@@ -223,7 +279,8 @@ class App(tk.Tk):
         super().__init__(); FONT=_font()
         self.title("Smart VLSM Planner"); self.geometry("1440x900")
         self.minsize(1180,760); self.configure(bg=BG); self.demo=demo
-        self.alloc=[]; self.flow_on=True; self.flow_phase=0.0; self.flow_paths=[]; self._flow_job=None; self.score=0; self.asked=0; self.streak=0; self.answer=None
+        self.alloc=[]; self.alloc_base=""; self.topology_source="example"; self.topology_note=""
+        self.flow_on=True; self.flow_phase=0.0; self.flow_paths=[]; self._flow_job=None; self.score=0; self.asked=0; self.streak=0; self.answer=None
         self.current_question=""; self.history=[]; self.answered=False
         self.problem=None; self.problem_entries={}; self.problem_difficulty="Medium"; self.problem_diff_btns={}
         st=ttk.Style(self); st.theme_use("clam")
@@ -285,6 +342,7 @@ class App(tk.Tk):
         self.pages[key].pack(fill="both",expand=True,padx=30,pady=20)
         self._draw_nav()
         if key=="office":
+            self.sync_topology()
             self.after(80,self.draw_office); self.after(140,self._flow_tick)
         if key=="planner": self.after(80,self.draw_chart)
     # ----- planner -----
@@ -343,22 +401,56 @@ class App(tk.Tk):
             if not ln.strip(): continue
             name,hosts=ln.rsplit(",",1); out.append((name.strip(),int(hosts)))
         return out
-    def calculate(self):
-        try: self.alloc=allocate_vlsm(self.base.get(),self.parse_reqs())
-        except Exception as e: messagebox.showerror("VLSM",str(e)); return
+    def calculate(self,source="planner"):
+        try: alloc=allocate_vlsm(self.base.get(),self.parse_reqs())
+        except Exception as e: messagebox.showerror("VLSM",str(e)); return False
+        self._apply_allocation(alloc,self.base.get(),source)
+        return True
+    def _apply_allocation(self,alloc,base_text,source):
+        self.alloc=alloc
+        self.alloc_base=str(ipaddress.ip_network(base_text,strict=False))
+        self.topology_source=source; self.topology_note=""
         for i in self.tree.get_children(): self.tree.delete(i)
         for n,a in enumerate(self.alloc):
             self.tree.insert("","end",tags=("odd",) if n%2 else (),values=(
                 a["name"],a["hosts"],a["network"],"/"+str(a["prefix"]),a["mask"],
                 f'{a["first"]}  –  {a["last"]}',a["broadcast"],a["wasted"]))
         total=sum(a["size"] for a in self.alloc); hosts=sum(a["hosts"] for a in self.alloc)
-        base=ipaddress.ip_network(self.base.get(),strict=False)
+        base=ipaddress.ip_network(self.alloc_base)
         vals=[f"{total} / {base.num_addresses}",str(base.num_addresses-total),
               str(len(self.alloc)),f"{100*hosts/total:.0f}%" if total else "—"]
         for v,t in zip(self.stat_vals,vals): v.configure(text=t)
         self.status.configure(text=f"✓  Allocated {total} of {base.num_addresses} addresses "
             f"({100*total/base.num_addresses:.0f}% used)  •  {base.num_addresses-total} still free")
+        self._update_topology_subtitle()
         self.after(60,self.draw_chart)
+        if getattr(self,"current","")=="office": self.after(60,self.draw_office)
+    def sync_topology(self):
+        """Topology always reflects the planner inputs: recalculate from
+        whatever is typed there now, even if Calculate was not pressed.
+        Invalid inputs keep the last good plan, with a visible note."""
+        try:
+            reqs=self.parse_reqs()
+            if not reqs: raise ValueError("no departments entered in the planner")
+            alloc=allocate_vlsm(self.base.get(),reqs)
+        except Exception as e:
+            self.topology_note=f"Planner inputs need fixing ({e}); showing the last calculated plan."
+            self._update_topology_subtitle(); return
+        is_example=(str(ipaddress.ip_network(self.base.get(),strict=False))=="192.168.10.0/24"
+                    and reqs==OFFICE and self.topology_source=="example")
+        self._apply_allocation(alloc,self.base.get(),
+                               "example" if is_example else "planner")
+    def _update_topology_subtitle(self):
+        if not hasattr(self,"topology_sub"): return
+        if self.topology_note:
+            self.topology_sub.configure(text=self.topology_note,fg=CORAL); return
+        if self.topology_source=="example":
+            text=(f"EXAMPLE — office plan on {self.alloc_base}. "
+                  "Edit the planner and this drawing follows.")
+        else:
+            text=(f"From your VLSM Planner — {self.alloc_base}, "
+                  f"{len(self.alloc)} subnets. Each link shows its subnet and gateway.")
+        self.topology_sub.configure(text=text,fg=MUTED)
     def draw_chart(self):
         c=self.chart; c.delete("all"); w=c.winfo_width()
         if w<200 or not self.alloc: return
@@ -558,9 +650,30 @@ class App(tk.Tk):
         self.history_tree.tag_configure("ok",foreground=GREEN)
         self.history_tree.tag_configure("bad",foreground=CORAL)
         self.history_tree.pack(fill="both",expand=True,padx=14,pady=(0,12))
-        strip=self.card(p); strip.configure(bg="#FFF7E8",highlightbackground="#F3DFB8"); strip.pack(fill="x",pady=(12,0))
-        self.label(strip,"Size = 2^(32 − Prefix)      Usable = Size − 2      Mask last octet = 256 − Size",
-                   11,"#8A6116",True,"#FFF7E8").pack(padx=18,pady=11)
+        # Formulas stay hidden until asked for, so the trainer can be used
+        # as a real test first.
+        self.formulas_shown=False
+        toggle_row=tk.Frame(p,bg=BG); toggle_row.pack(fill="x",pady=(12,0))
+        self.formulas_btn=Pill(toggle_row,"Show formulas",self.toggle_formulas,SOFT,INK,164)
+        self.formulas_btn.pack(side="left")
+        self.formula_strip=self.card(p)
+        self.formula_strip.configure(bg="#FFF7E8",highlightbackground="#F3DFB8")
+        self.label(self.formula_strip,
+                   "Size = 2^(32 − Prefix)      Size = 256 − Mask last octet      "
+                   "Usable = Size − 2      Mask last octet = 256 − Size\n"
+                   "VLSM: sort largest first  •  Need = hosts + 2  •  "
+                   "Size = smallest power of 2 ≥ hosts + 2\n"
+                   "Prefix = 32 − log2(Size)  •  Next network = current network + Size  •  "
+                   "Wasted = Usable − hosts",
+                   10,"#8A6116",True,"#FFF7E8",justify="center").pack(padx=14,pady=8)
+    def toggle_formulas(self):
+        self.formulas_shown=not self.formulas_shown
+        if self.formulas_shown:
+            self.formula_strip.pack(fill="x",pady=(10,0))
+            self.formulas_btn.set_text("Hide formulas")
+        else:
+            self.formula_strip.pack_forget()
+            self.formulas_btn.set_text("Show formulas")
     def new_question(self):
         q,self.answer=make_question(); self.current_question=q; self.answered=False
         self.q_label.configure(text=q)
@@ -585,33 +698,44 @@ class App(tk.Tk):
         self.streak_val.configure(text=str(self.streak))
     # ----- analyzer -----
     def _analyzer(self,p):
-        self.head(p,"IP Analyzer","Network, range, mask and binary for one address.")
+        self.head(p,"IP Analyzer — Check Your Own",
+                  "Type your own IP and mask (or prefix), then press Check.")
         card=self.card(p); card.pack(fill="x")
-        row=tk.Frame(card,bg=CARD); row.pack(anchor="w",padx=24,pady=22)
-        self.label(row,"Address / prefix",10,MUTED,True).pack(side="left",padx=(0,12))
-        self.ip_var=tk.StringVar(value="192.168.10.77/26")
-        e=self.entry(row,self.ip_var,26,13); e.pack(side="left",ipady=9)
+        self.label(card,"MANUAL CHECK",8,TEAL,True).pack(anchor="w",padx=24,pady=(16,2))
+        row=tk.Frame(card,bg=CARD); row.pack(anchor="w",padx=24,pady=(0,6))
+        self.label(row,"IP address (optional)",10,MUTED,True).pack(side="left",padx=(0,10))
+        self.ip_var=tk.StringVar(value="192.168.10.77")
+        e=self.entry(row,self.ip_var,20,13); e.pack(side="left",ipady=9)
         e.bind("<Return>",lambda ev:self.analyze())
-        Pill(row,"Analyze  →",self.analyze,TEAL,"white",140).pack(side="left",padx=12)
+        self.label(row,"Subnet mask / prefix",10,MUTED,True).pack(side="left",padx=(18,10))
+        self.mask_var=tk.StringVar(value="255.255.255.192")
+        e2=self.entry(row,self.mask_var,20,13); e2.pack(side="left",ipady=9)
+        e2.bind("<Return>",lambda ev:self.analyze())
+        Pill(row,"Check  →",self.analyze,TEAL,"white",130).pack(side="left",padx=12)
+        self.label(card,"Examples:  mask 255.255.255.192   •   prefix /26   •   "
+                        "leave the IP empty to check the mask alone.",
+                   10,MUTED,False).pack(anchor="w",padx=24,pady=(0,16))
         grid=tk.Frame(p,bg=BG); grid.pack(fill="x",pady=16)
         self.tiles={}
-        fields=[("Network address","network",TEAL),("Broadcast","broadcast",CORAL),
-                ("First usable","first",GREEN),("Last usable","last",GREEN),
+        fields=[("Prefix","prefix",TEAL),("Block size","total",SKY),
+                ("Usable hosts","usable",SKY),("Subnets in a /24","subnets24",SKY),
                 ("Subnet mask","mask",VIOLET),("Wildcard mask","wildcard",VIOLET),
-                ("Block size","total",SKY),("Usable hosts","usable",SKY),
-                ("Class","cls",AMBER),("Scope","scope",AMBER),
-                ("Prefix","prefix",TEAL),("IP address","ip",NAVY)]
+                ("Mask last octet","mask_last",VIOLET),("Host bits","host_bits",VIOLET),
+                ("Network address","network",TEAL),("First usable","first",GREEN),
+                ("Last usable","last",GREEN),("Broadcast","broadcast",CORAL),
+                ("IP address","ip",NAVY),("Borrowed bits (from /24)","borrowed",AMBER),
+                ("Class","cls",AMBER),("Scope","scope",AMBER)]
         for i,(lab,k,col) in enumerate(fields):
             c=self.card(grid); c.grid(row=i//4,column=i%4,sticky="nsew",padx=7,pady=7)
-            self.label(c,lab.upper(),8,MUTED,True).pack(anchor="w",padx=16,pady=(14,4))
-            v=self.label(c,"—",15,col,True); v.pack(anchor="w",padx=16,pady=(0,14))
+            self.label(c,lab.upper(),8,MUTED,True).pack(anchor="w",padx=16,pady=(10,3))
+            v=self.label(c,"—",15,col,True); v.pack(anchor="w",padx=16,pady=(0,10))
             self.tiles[k]=v
         for i in range(4): grid.columnconfigure(i,weight=1)
         bin_card=self.card(p); bin_card.pack(fill="x")
-        self.label(bin_card,"BINARY",8,MUTED,True).pack(anchor="w",padx=18,pady=(14,4))
+        self.label(bin_card,"BINARY (IP, OR MASK IF NO IP)",8,MUTED,True).pack(anchor="w",padx=18,pady=(12,4))
         self.binary_val=self.label(bin_card,"—",14,INK,True); self.binary_val.pack(anchor="w",padx=18,pady=(0,14))
     def analyze(self):
-        try: d=analyze_ip(self.ip_var.get())
+        try: d=analyze_ip(self.ip_var.get(),self.mask_var.get())
         except Exception as e: messagebox.showerror("IP Analyzer",str(e)); return
         for k,v in self.tiles.items():
             v.configure(text=("/"+str(d[k])) if k=="prefix" else str(d[k]))
@@ -621,20 +745,25 @@ class App(tk.Tk):
         top=tk.Frame(p,bg=BG); top.pack(fill="x")
         left=tk.Frame(top,bg=BG); left.pack(side="left")
         self.label(left,"Network Topology Diagram",24,INK,True,BG).pack(anchor="w")
-        self.label(left,"Each link is labelled with its subnet and gateway.",
-                   11,MUTED,False,BG).pack(anchor="w",pady=(3,0))
+        self.topology_sub=self.label(left,"Drawn from your VLSM Planner allocation.",
+                   11,MUTED,False,BG)
+        self.topology_sub.pack(anchor="w",pady=(3,0))
         btns=tk.Frame(top,bg=BG); btns.pack(side="right")
-        self.flow_btn=Pill(btns,"Packet flow: On",self.toggle_flow,"white",INK,152)
+        self.flow_btn=Pill(btns,"Packet flow: On",self.toggle_flow,"white",INK,134,9)
         self.flow_btn.pack(side="left",padx=4)
-        Pill(btns,"Load into Planner  \u2192",lambda:(self.load_office(),self.show("planner")),TEAL,"white",196).pack(side="left",padx=4)
+        Pill(btns,"Load office example",lambda:self.load_office(stay=True),
+             "white",INK,158,9).pack(side="left",padx=4)
+        Pill(btns,"Open Planner  \u2192",lambda:self.show("planner"),TEAL,"white",138,9).pack(side="left",padx=4)
         card=self.card(p); card.pack(fill="both",expand=True,pady=(16,0))
         self.office_canvas=tk.Canvas(card,bg=CARD,highlightthickness=0)
         self.office_canvas.pack(fill="both",expand=True,padx=8,pady=8)
-    def load_office(self):
+    def load_office(self,stay=False):
         self.base.set("192.168.10.0/24")
         self.reqs.delete("1.0","end")
         self.reqs.insert("1.0","\n".join(f"{n}, {h}" for n,h in OFFICE))
-        self.calculate()
+        self.calculate(source="example")
+        if stay and getattr(self,"current","")=="office":
+            self.after(60,self.draw_office)
     def toggle_flow(self):
         self.flow_on=not self.flow_on
         self.flow_btn.set_text("Packet flow: On" if self.flow_on else "Packet flow: Off")
@@ -689,34 +818,64 @@ class App(tk.Tk):
             c.create_line(cx-11,cy+17,cx+11,cy+17,fill="#B9C8DC",width=3)
         c.create_text(cx,cy+30,text=label,fill=MUTED,font=(FONT,8))
     def draw_office(self):
+        """Draw the topology from the current planner allocation.
+
+        Departments, subnets, gateways and host counts all come from
+        self.alloc (kept in sync with the planner inputs by
+        sync_topology/calculate). A department whose name contains
+        "WAN" becomes the Internet link instead of a card. Layout
+        adapts to the department count; beyond 12 cards the rest are
+        summarised in one "+N more" card.
+        """
         c=self.office_canvas; c.delete("all"); self.flow_paths=[]
         W,H=c.winfo_width(),c.winfo_height()
-        if W<700: return
+        if W<700:
+            if getattr(self,"current","")=="office": self.after(150,self.draw_office)
+            return
         for x in range(24,W,34):
             for y in range(24,H,34): c.create_oval(x,y,x+3,y+3,fill="#E4EBF4",outline="")
-        alloc=allocate_vlsm("192.168.10.0/24",OFFICE)
-        wan=[a for a in alloc if a["name"]=="WAN Link"][0]
-        depts=[a for a in alloc if a["name"]!="WAN Link"]
+        alloc=self.alloc
+        if not alloc:
+            rr(c,W/2-300,H/2-60,W/2+300,H/2+60,18,fill="white",outline=LINE)
+            c.create_text(W/2,H/2-18,text="No allocation yet",fill=INK,font=(FONT,15,"bold"))
+            c.create_text(W/2,H/2+14,text="Enter departments in the VLSM Planner, "
+                          "or load the office example.",fill=MUTED,font=(FONT,11))
+            return
+        base=ipaddress.ip_network(self.alloc_base) if self.alloc_base else None
+        wan=next((a for a in alloc if "wan" in a["name"].lower()),None)
+        depts=[a for a in alloc if a is not wan]
+        hidden=[]
+        if len(depts)>12:
+            hidden=depts[11:]; depts=depts[:11]
+        n=len(depts)+(1 if hidden else 0)
         cx=W/2
-        cw,ch,gx=252,164,22
-        total_w=4*cw+3*gx; x0=(W-total_w)/2
-        rows_y=[188,392]
+        # ---- adaptive grid ----
+        cols=1 if n<=1 else 2 if n<=4 else 3 if n<=6 else 4
+        rows=max(1,math.ceil(n/cols)) if n else 1
+        gx,gy=22,34
+        cw=min(300,(W-44-(cols-1)*gx)/cols)
+        top_y,bottom=190,H-100
+        ch=min(172,(bottom-top_y-(rows-1)*gy)/rows) if rows else 172
+        ch=max(ch,96)
+        grid_w=cols*cw+(cols-1)*gx; x0=(W-grid_w)/2
         def dept_xy(i):
-            return x0+(i%4)*(cw+gx), rows_y[i//4]
+            return x0+(i%cols)*(cw+gx), top_y+(i//cols)*(ch+gy)
+        def trunc(text,limit):
+            return text if len(text)<=limit else text[:max(1,limit-1)]+"…"
         # ---- links (drawn first, cards cover their ends) ----
-        bus_y=152
+        bus_y=154
         for i,a in enumerate(depts):
-            x,y=dept_xy(i); mx=x+cw/2; sw_y=y+72; col=PALETTE[i]
-            if i<4:
-                pts=[(cx,104),(cx,bus_y),(mx,bus_y),(mx,sw_y)]
+            x,y=dept_xy(i); mx=x+cw/2; col=PALETTE[i%len(PALETTE)]
+            if i<cols:
+                pts=[(cx,106),(cx,bus_y),(mx,bus_y),(mx,y+10)]
             else:
-                col_i=i%4
-                route_x=(x0-20) if col_i==0 else (x0+col_i*(cw+gx)-gx/2)
-                pts=[(cx,104),(cx,bus_y),(route_x,bus_y),(route_x,372),(mx,372),(mx,sw_y)]
+                route_x=(x0-18) if i%cols==0 else (x0+(i%cols)*(cw+gx)-gx/2)
+                chan=y-gy/2
+                pts=[(cx,106),(cx,bus_y),(route_x,bus_y),(route_x,chan),(mx,chan),(mx,y+10)]
             self.flow_paths.append((pts,col))
             c.create_line(*[v for pt in pts for v in pt],fill="#C4D3E6",width=2.5)
-        # WAN link
-        wan_pts=[(196,64),(cx-138,64)]
+        # WAN / Internet link
+        wan_pts=[(200,64),(cx-138,64)]
         self.flow_paths.append((wan_pts,"#8A9BB5"))
         c.create_line(*[v for pt in wan_pts for v in pt],fill="#C4D3E6",width=2.5)
         # ---- Internet / WAN cloud ----
@@ -724,11 +883,14 @@ class App(tk.Tk):
             c.create_oval(ox,oy,ox+ow,oy+oh,fill="#F4F8FD",outline="#C9D6E6",width=1.5)
         c.create_text(122,52,text="Internet",fill=INK,font=(FONT,12,"bold"))
         c.create_text(122,72,text="WAN",fill=MUTED,font=(FONT,9,"bold"))
-        # WAN link label
-        lx=(196+cx-138)/2
-        rr(c,lx-95,80,lx+95,104,12,fill="white",outline=LINE)
-        c.create_text(lx,92,text=f'WAN {wan["network"]}/{wan["prefix"]} \u00b7 .{wan["first"].rsplit(".",1)[1]}',
-                      fill=MUTED,font=(FONT,9,"bold"))
+        lx=min((200+cx-138)/2,258)
+        if wan:
+            wan_txt=f'WAN {wan["network"]}/{wan["prefix"]} · GW {wan["first"]}'
+        else:
+            wan_txt="Internet / WAN link"
+        half=min(104,max(78,len(wan_txt)*3.1))
+        rr(c,lx-half,80,lx+half,104,12,fill="white",outline=LINE)
+        c.create_text(lx,92,text=wan_txt,fill=MUTED,font=(FONT,8,"bold"))
         # ---- Core Router ----
         rr(c,cx-138,24,cx+138,104,22,fill=NAVY,outline="")
         rr(c,cx-138,24,cx+138,66,22,fill=NAVY2,outline="")
@@ -737,7 +899,9 @@ class App(tk.Tk):
         c.create_text(cx-96,62,text="\u25c8",fill="white",font=(FONT,16,"bold"))
         c.create_text(cx-62,48,anchor="w",text="Core Router",fill="white",font=(FONT,15,"bold"))
         c.create_text(cx-62,72,anchor="w",text="Gateway for every subnet",fill="#9FB4D0",font=(FONT,10))
-        c.create_text(cx-62,90,anchor="w",text="192.168.10.0/24 \u00b7 VLSM",fill="#7E97B8",font=(FONT,9))
+        src="EXAMPLE" if self.topology_source=="example" else "PLANNER"
+        c.create_text(cx-62,90,anchor="w",text=f"{self.alloc_base} \u00b7 VLSM \u00b7 {src}",
+                      fill="#7E97B8",font=(FONT,9))
         c.create_oval(cx-4,100,cx+4,108,fill=TEAL,outline="white",width=2)
         # how-to-read note (right of router)
         nx=W-268
@@ -746,42 +910,64 @@ class App(tk.Tk):
         c.create_text(nx+16,66,anchor="w",text="Each colour = one subnet",fill="#8A6116",font=(FONT,9))
         c.create_text(nx+16,84,anchor="w",text="Gateway = first usable IP",fill="#8A6116",font=(FONT,9))
         # ---- department clusters: switch + devices ----
-        kinds={"Guest Wi-Fi":("ap","Access Point"),"Printers/IoT":("printer","Printer"),
-               "Servers":("server","Server")}
+        def kind_of(name):
+            low=name.lower()
+            if "guest" in low or "wi-fi" in low or "wifi" in low: return "ap","Access Point"
+            if "print" in low: return "printer","Printer"
+            if "server" in low: return "server","Server"
+            return "pc","PC"
         for i,a in enumerate(depts):
-            x,y=dept_xy(i); col=PALETTE[i]
+            x,y=dept_xy(i); col=PALETTE[i%len(PALETTE)]
             rr(c,x+3,y+5,x+cw+3,y+ch+5,16,fill="#E7EDF5",outline="")
             rr(c,x,y,x+cw,y+ch,16,fill="white",outline=LINE,width=1)
             rr(c,x,y,x+cw,y+7,3,fill=col,outline="")
             c.create_rectangle(x,y+4,x+cw,y+8,fill=col,outline="")
-            c.create_oval(x+16,y+18,x+28,y+30,fill=col,outline="")
-            c.create_text(x+36,y+24,anchor="w",text=a["name"],fill=INK,font=(FONT,12,"bold"))
-            c.create_text(x+16,y+46,anchor="w",text=f'{a["network"]}/{a["prefix"]}',fill=col,font=(FONT,12,"bold"))
-            c.create_text(x+16,y+152,anchor="w",text=f'Bcast .{a["broadcast"].rsplit(".",1)[1]}',fill=MUTED,font=(FONT,8))
-            # switch
-            rr(c,x+16,y+58,x+96,y+86,9,fill=NAVY,outline="")
-            c.create_text(x+28,y+72,anchor="w",text="SW",fill="white",font=(FONT,9,"bold"))
+            c.create_oval(x+16,y+16,x+28,y+28,fill=col,outline="")
+            c.create_text(x+36,y+22,anchor="w",text=trunc(a["name"],int(cw/8.5)),
+                          fill=INK,font=(FONT,12,"bold"))
+            c.create_text(x+16,y+42,anchor="w",text=f'{a["network"]}/{a["prefix"]}',
+                          fill=col,font=(FONT,12,"bold"))
+            c.create_text(x+16,y+ch-12,anchor="w",text=f'Bcast {a["broadcast"]}',
+                          fill=MUTED,font=(FONT,8))
+            # switch + gateway/hosts
+            rr(c,x+16,y+54,x+96,y+80,9,fill=NAVY,outline="")
+            c.create_text(x+28,y+67,anchor="w",text="SW",fill="white",font=(FONT,9,"bold"))
             for k in range(4):
                 px=x+56+k*10
-                c.create_oval(px,y+68,px+6,y+74,fill=col if k<3 else "#44597A",outline="")
-            c.create_text(x+108,y+66,anchor="w",text=f'GW {a["first"]}',fill=INK,font=(FONT,9,"bold"))
-            c.create_text(x+108,y+82,anchor="w",text=f'{a["hosts"]} hosts \u00b7 {a["usable"]} usable',fill=MUTED,font=(FONT,9))
-            # devices hanging off the switch
-            kind,lab=kinds.get(a["name"],("pc","PC"))
-            for k,dx in enumerate((48,126,204)):
-                dcx=x+dx
-                c.create_line(x+56,y+86,dcx,y+104,fill="#D5E0EE",width=1.5)
-                self._device(c,dcx,y+122,kind,col,lab if k==1 else "")
-            if a["hosts"]>3:
-                c.create_text(x+cw-14,y+152,anchor="e",text=f'+{a["hosts"]-3} more',fill=MUTED,font=(FONT,8,"bold"))
+                c.create_oval(px,y+64,px+6,y+70,fill=col if k<3 else "#44597A",outline="")
+            gw_fs=9 if cw>=230 else 8
+            c.create_text(x+104,y+61,anchor="w",text=f'GW {a["first"]}',
+                          fill=INK,font=(FONT,gw_fs,"bold"))
+            c.create_text(x+104,y+76,anchor="w",
+                          text=f'{a["hosts"]} hosts \u00b7 {a["usable"]} usable',
+                          fill=MUTED,font=(FONT,9))
+            if ch>=152:  # room for devices under the switch
+                kind,lab=kind_of(a["name"])
+                dev_y=y+ch-58
+                for k,frac in enumerate((0.19,0.5,0.81)):
+                    dcx=x+cw*frac
+                    c.create_line(x+56,y+80,dcx,dev_y-14,fill="#D5E0EE",width=1.5)
+                    self._device(c,dcx,dev_y,kind,col,lab if k==1 and ch>=150 else "")
+                if a["hosts"]>3:
+                    c.create_text(x+cw-14,y+ch-12,anchor="e",text=f'+{a["hosts"]-3} more',
+                                  fill=MUTED,font=(FONT,8,"bold"))
+        if hidden:
+            i=len(depts); x,y=dept_xy(i)
+            rr(c,x,y,x+cw,y+ch,16,fill=SOFT,outline=LINE,width=1)
+            c.create_text(x+cw/2,y+ch/2-16,text=f"+{len(hidden)} more departments",
+                          fill=INK,font=(FONT,12,"bold"))
+            c.create_text(x+cw/2,y+ch/2+8,text="See the Planner table for the full list",
+                          fill=MUTED,font=(FONT,9))
+            c.create_text(x+cw/2,y+ch/2+28,
+                          text=trunc(", ".join(a["name"] for a in hidden),int(cw/6)),
+                          fill=MUTED,font=(FONT,8))
         # ---- link labels (subnet + gateway on every router link) ----
         for i,a in enumerate(depts):
-            x,y=dept_xy(i); mx=x+cw/2
-            ly=170 if i<4 else 372
-            gw_last=a["first"].rsplit(".",1)[1]
-            txt=f'{a["network"]}/{a["prefix"]} \u00b7 GW .{gw_last}'
-            rr(c,mx-90,ly-12,mx+90,ly+12,12,fill="white",outline=LINE)
-            c.create_oval(mx-82,ly-4,mx-74,ly+4,fill=PALETTE[i],outline="")
+            x,y=dept_xy(i); mx=x+cw/2; ly=y-gy/2
+            txt=f'{a["network"]}/{a["prefix"]} \u00b7 GW {a["first"]}'
+            half=min(cw/2+16,max(86,len(txt)*3.3))
+            rr(c,mx-half,ly-12,mx+half,ly+12,12,fill="white",outline=LINE)
+            c.create_oval(mx-half+8,ly-4,mx-half+16,ly+4,fill=PALETTE[i%len(PALETTE)],outline="")
             c.create_text(mx+8,ly,text=txt,fill=INK,font=(FONT,9,"bold"))
         # ---- legend / explanation strip ----
         ly0=H-86
@@ -796,19 +982,37 @@ class App(tk.Tk):
             c.create_text(sx+13,ly0+31,text=n,fill="white",font=(FONT,11,"bold"))
             c.create_text(sx+36,ly0+24,anchor="w",text=t1,fill=INK,font=(FONT,10,"bold"))
             c.create_text(sx+36,ly0+42,anchor="w",text=t2,fill=MUTED,font=(FONT,9))
+        used=sum(a["size"] for a in alloc)
         px=W-252
         c.create_oval(px,ly0+22,px+16,ly0+38,fill=TEAL,outline="white",width=2)
         c.create_text(px+26,ly0+24,anchor="w",text="Packet flow",fill=INK,font=(FONT,10,"bold"))
-        c.create_text(px+26,ly0+42,anchor="w",text="188/256 used \u00b7 68 free",fill=MUTED,font=(FONT,9))
+        if base:
+            c.create_text(px+26,ly0+42,anchor="w",
+                          text=f"{used}/{base.num_addresses} used \u00b7 {base.num_addresses-used} free",
+                          fill=MUTED,font=(FONT,9))
         if self.flow_on: self._draw_packets()
     def _tour(self,step):
         steps=["office","planner","problems","trainer","analyzer","office"]
         if step<len(steps):
             self.show(steps[step])
+            if steps[step]=="planner":
+                # Demo-tour only: replace the office example with a
+                # different plan, so the final topology proves it is
+                # drawn from the planner, not a fixed picture.
+                self.after(1000,self._demo_custom_plan)
             if steps[step]=="problems": self.after(1500,self._demo_problem_answers)
-            if steps[step]=="trainer": self.after(700,self._demo_trainer_answer,8)
-            wait=4600 if steps[step]=='office' else 5200 if steps[step]=='problems' else 6400 if steps[step]=='trainer' else 2300
+            if steps[step]=="trainer":
+                self.after(700,self._demo_trainer_answer,8)
+                # Reveal the hidden formulas briefly at the end.
+                self.after(5700,lambda: None if self.formulas_shown else self.toggle_formulas())
+            wait=4600 if steps[step]=='office' else 5200 if steps[step]=='problems' else 6400 if steps[step]=='trainer' else 3400 if steps[step]=='planner' else 2300
             self.after(wait,self._tour,step+1)
+    def _demo_custom_plan(self):
+        self.base.set("172.16.4.0/22")
+        self.reqs.delete("1.0","end")
+        self.reqs.insert("1.0","Engineering, 180\nSales, 95\nSupport, 40\n"
+                               "HR, 17\nPrinters, 6\nWAN Link, 2")
+        self.calculate()
     def _demo_problem_answers(self):
         # Demo-tour only: fill two rows correctly and one field wrong so the
         # per-field correction, score and solution are visible on video.

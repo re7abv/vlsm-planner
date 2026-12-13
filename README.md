@@ -16,6 +16,8 @@ to install.
 
 ![Subnetting Trainer](screenshot-trainer.png)
 
+![IP Analyzer manual check](screenshot-analyzer.png)
+
 ## What is in it
 
 **VLSM Planner.** Type a base network and how many hosts each department
@@ -33,34 +35,49 @@ each subnet. "Check all answers" marks every field and gives a score.
 **Subnetting Trainer.** One short question at a time: network address,
 broadcast, usable hosts, mask or block size. It checks the answer,
 keeps score and streak, and lists every question tried underneath with
-my answer, the correct answer and whether I got it right.
+my answer, the correct answer and whether I got it right. The formulas
+are hidden by default; a "Show formulas" button reveals them when I
+want a reminder.
 
-**IP Analyzer.** Give it an address and prefix, for example
-192.168.10.77/26, and it works out the network (.64), broadcast (.127),
-usable range, mask, wildcard and the binary form.
+**IP Analyzer — Check Your Own.** This is the manual check: I type my
+own IP and subnet mask (for example 192.168.10.77 and
+255.255.255.192), or just a prefix like /26, press Check, and it shows
+everything: prefix, block size, usable hosts, subnets in a /24, mask,
+wildcard, network, first and last usable, broadcast and the binary
+form. The IP can be left empty to check a mask on its own.
 
-**Network Topology.** A drawing of the example below: the WAN link into
-the core router, then a switch and devices for each department. Each
-link is labelled with its subnet and gateway, and there is a packet-flow
-animation that can be switched off. The example can be loaded back into
-the planner.
+**Network Topology.** A drawing of whatever plan is currently in the
+VLSM Planner: the WAN link into the core router, then a switch and
+devices for each department, with every link labelled with its subnet
+and gateway. Change the base network or the departments and the
+drawing follows, even before pressing Calculate. It opens on the
+office example below, labelled EXAMPLE, and a "Load office example"
+button brings that example back. There is a packet-flow animation
+that can be switched off. The topology screenshot above is a
+different plan (172.16.4.0/22), to show it is not a fixed picture.
 
 ## Formulas I keep forgetting
 
 - Block size = 2^(32 - Prefix)
+- Size = 256 - Mask last octet
 - Usable hosts = Size - 2
 - Mask last octet = 256 - Size
-- In VLSM, allocate the largest subnet first.
+- VLSM: sort largest first; need = hosts + 2
+- VLSM size = smallest power of 2 that is >= hosts + 2
+- VLSM prefix = 32 - log2(Size)
+- Next network = current network + Size
+- Wasted = Usable - hosts
 
 ## Running it
 
 On Windows, double-click `INSTALL_AND_RUN.bat`. Or run
 `python smart_vlsm_planner.py` (Python 3.10 or newer).
 
-## The example in the screenshots
+## The office example
 
 Base network 192.168.10.0/24, eight departments. 188 of the 256
-addresses get used and 68 stay free.
+addresses get used and 68 stay free. This is the plan the program
+opens with, and the one in the planner screenshot.
 
 | Department | Hosts | Subnet | Usable range |
 |---|---:|---|---|
